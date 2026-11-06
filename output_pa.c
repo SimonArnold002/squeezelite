@@ -299,7 +299,16 @@ static bool sas_refused = false;     // HiBy's track failed: the AudioTrack or p
 static bool sas_dsd_refused = false; // HiBy's DSD track failed: DSD as PCM until the player restarts
 static bool pcm_sas = false;         // the PCM writer running uses HiBy's track, not a Java AudioTrack
 static bool es_refused = false;      // Eversolo's sink failed: DSD as PCM until the player restarts
-static bool es_native_refused = false; // it failed on native DSD: DoP until the player restarts
+static bool es_native_refused = false; // it failed on native DSD ES_NATIVE_TRIES times running: DoP until the output goes off
+static unsigned es_native_fails = 0; // its native DSD failures running, none after ES_NATIVE_GOOD_S of play
+#define ES_NATIVE_TRIES 2            // native DSD failures running before later DSD tracks go as DoP
+#define ES_NATIVE_GOOD_S 5           // seconds a native sink plays before its failure starts a new run
+#define ES_LOSS_WAIT_MS 1000         // after a failed write, the time the A8 has to show its DAC went elsewhere
+#define ES_LOSS_POLL_MS 20           // looked at that often meanwhile (es_watch's pass)
+unsigned es_loss_wait_ms = ES_LOSS_WAIT_MS; // the harness shortens it
+#define ES_RELEASE_MS 300            // after we close an AAudio output, the time the A8 has to let it go (0.13-0.18 s seen)
+static bool es_pa_closed = false;    // _pa_open closed a portaudio stream that no sink open has waited for since
+static u32_t es_pa_closed_at;        // when
 
 bool pcm_track_on = false;           // set by android.c before output_init_pa: Android 8.1, see pcm_writer
 bool sas_on = false;                 // set by android.c before output_init_pa: HiBy's own route, see pcm_writer
@@ -323,12 +332,29 @@ static bool pcm_writer_takes(unsigned rate) {
 
 // called with the output lock held, by android.c from the A8's DSD output setting: the format later DSD
 // tracks go to Eversolo's sink in (dsd.c reads output.dsdfmt at each track start), native DSD or DoP.
-// After the sink failed on one it stays at the next one down until the player restarts
+// After the sink failed on DoP it stays at PCM until the player restarts; after it failed on native DSD
+// (ES_NATIVE_TRIES times running) at DoP, until _es_native_may_return lets it go
 dsd_format _es_dsd_format(bool native) {
 	if (!es_refused) {
 		output.dsdfmt = native && !es_native_refused ? DSD_U32_BE : DOP;
 	}
 	return output.dsdfmt;
+}
+
+// called with the output lock held, by android.c's es_watch each second while the A8 is set to Native and
+// later DSD tracks go as DoP: whether native DSD may be asked for again. After the sink failed on it, only
+// once the output has gone off (a pause, a stop, the DAC to another source): the play that failed stays on
+// DoP, and the next one tries native DSD again. It used to stay on DoP until the player restarted, which
+// left a whole evening's DSD on DoP with nothing to say so but the A8's 705.6k under DSD256 (ledger §A3
+// EVERSOLO NATIVE NOT REGRESSED)
+bool _es_native_may_return(void) {
+	if (es_refused || output.dsdfmt != DOP) return false;
+	if (es_native_refused) {
+		if (output.state != OUTPUT_OFF) return false;
+		es_native_refused = false;
+		es_native_fails = 0;
+	}
+	return true;
 }
 #endif
 
@@ -410,6 +436,12 @@ void _pa_open(void) {
 			LOG_WARN("error closing stream: %s", Pa_GetErrorText(err));
 		}
 		LOCK;
+#if ANDROID_DSD
+		if (es_on) {
+			es_pa_closed = true; // pcm_writer gives the A8 time to let it go before it opens the sink
+			es_pa_closed_at = gettime_ms();
+		}
+#endif
 	}
 
 #if ANDROID_DSD
@@ -461,7 +493,8 @@ void _pa_open(void) {
 		output.error_opening = false;
 		return;
 	} else if ((output.outfmt == DOP || output.outfmt == DSD_U32_BE) && es_on) {
-		// DSD as DoP or native DSD through Eversolo's sink (pcm_writer); after it failed, the rest of this
+		// DSD as DoP or native DSD through Eversolo's sink (pcm_writer). A first native DSD failure opens
+		// it again; after a refusal (DoP once, native DSD ES_NATIVE_TRIES times running) the rest of this
 		// track is held silent, and later ones go as DoP (after native DSD) or are decoded to PCM
 		dsd_writer_start(es_refused || (output.outfmt == DSD_U32_BE && es_native_refused));
 		output.error_opening = false;
@@ -726,7 +759,7 @@ extern void dsd_track_close(void);
 #define DSD_CHUNK_FRAMES 4096 // squeezelite frames per write
 
 static thread_type dsd_thread;
-static volatile bool dsd_running = false;
+static bool dsd_running = false;    // the writer's stop flag; it reads it without the lock, so atomic
 static bool dsd_hold = false;       // the writer only holds the output, see _pa_open
 
 // DSD_U16_LE frames hold rev(b0) << 24 | rev(b1) << 16 per channel, b0 the earliest byte.
@@ -904,7 +937,7 @@ static void *dsd_writer(void *arg) {
 	}
 	track = dsd_writer_track(!hold && route_ok, rate);
 
-	while (dsd_running) {
+	while (__atomic_load_n(&dsd_running, __ATOMIC_ACQUIRE)) {
 		frames_t wanted = DSD_CHUNK_FRAMES, got;
 		u64_t played = track ? track_base + (u64_t)dsd_track_position() * 2 : written;
 		bool moved = false;
@@ -966,13 +999,13 @@ static void *dsd_writer(void *arg) {
 	dsd_track_close();
 
 	LOCK;
-	if (reopen && dsd_running) {
+	if (reopen && __atomic_load_n(&dsd_running, __ATOMIC_ACQUIRE)) {
 		// ended itself: hand the output back as portaudio does when its stream finishes
 		LOG_INFO("%s finished", hold ? "output hold" : "DSD output");
 		output.pa_reopen = true;
 		wake_controller();
 	}
-	dsd_running = false;
+	__atomic_store_n(&dsd_running, false, __ATOMIC_RELEASE);
 	UNLOCK;
 	return NULL;
 }
@@ -1055,6 +1088,23 @@ static void *pcm_writer(void *arg) {
 		LOG_DEBUG("PCM writer priority not raised: %s", strerror(errno));
 	}
 
+	if (es) {
+		// a PCM track has just played through AAudio: the A8 lets go of that output 0.13-0.18 s after we
+		// close it and refuses any open until then (createTrack -38). Opened 5 ms after, the sink was refused
+		// at every PCM -> DSD switch and came back 1 s later, after the wait below for a failed write (ledger
+		// §B EVERSOLO DSD256 STARTS RUN DRY, its (b) entry)
+		u32_t since;
+		LOCK;
+		since = es_pa_closed ? gettime_ms() - es_pa_closed_at : ES_RELEASE_MS;
+		es_pa_closed = false;
+		UNLOCK;
+		while (since < ES_RELEASE_MS) {
+			if (!__atomic_load_n(&dsd_running, __ATOMIC_ACQUIRE)) return NULL; // stopped first: nothing opened
+			usleep(ES_LOSS_POLL_MS * 1000);
+			since += ES_LOSS_POLL_MS;
+		}
+	}
+
 	if (es || sas) {
 		int ms = es ? es_track_open(rate, es_dsd) : sas_track_open(rate, dsd);
 		ok = ms >= 0;
@@ -1066,7 +1116,7 @@ static void *pcm_writer(void *arg) {
 		send_output_format_to_app(dsd || es, dsd || es_dsd ? rate * 32 : es ? rate * 16 : rate);
 	}
 
-	while (ok && dsd_running) {
+	while (ok && __atomic_load_n(&dsd_running, __ATOMIC_ACQUIRE)) {
 		frames_t wanted = DSD_CHUNK_FRAMES, got;
 
 		if (es || sas) {
@@ -1149,18 +1199,49 @@ static void *pcm_writer(void *arg) {
 		dsd_track_close();
 	}
 
+	if (!ok && es) {
+		// the A8 shows a moment after our track died that its DAC went to another source (package.now, or
+		// its play type, which es_watch reads and then turns the output off): wait for that before taking
+		// the failure for the sink refusing the format
+		u32_t waited = 0;
+		bool gone = false;
+		while (!gone && waited < es_loss_wait_ms && __atomic_load_n(&dsd_running, __ATOMIC_ACQUIRE)) {
+			LOCK;
+			gone = output.state == OUTPUT_OFF || es_dac_taken();
+			UNLOCK;
+			if (!gone) {
+				usleep(ES_LOSS_POLL_MS * 1000);
+				waited += ES_LOSS_POLL_MS;
+			}
+		}
+	}
+
 	LOCK;
-	if (!ok && es && es_dac_taken()) {
+	if (es_dsd && written >= (u64_t)rate * ES_NATIVE_GOOD_S) {
+		es_native_fails = 0; // this sink played: a failure from here starts a new run
+	}
+	if (!ok && es && output.state == OUTPUT_OFF) {
+		// the output went off as the write failed: es_watch saw the DAC go to another source (and paused
+		// LMS), or LMS paused. Not the sink refusing the format
+		LOG_INFO("Eversolo sink: its write failed as the output went off");
+	} else if (!ok && es && es_dac_taken()) {
 		// the A8 gave its DAC to one of its own sources, which kills our track: not a failed route. The
 		// output goes off, so the reopen below waits for play instead of taking the DAC straight back
 		// (android.c es_watch also pauses LMS)
 		LOG_INFO("Eversolo sink: the DAC went to another source");
 		es_output_lost();
 	} else if (!ok && es_dsd && !es_native_refused) {
-		// later tracks go as DoP (dsd.c reads output.dsdfmt at each track start)
-		LOG_ERROR("Eversolo sink failed on native DSD: DSD plays as DoP until the player restarts");
-		es_native_refused = true;
-		_es_dsd_format(false);
+		if (++es_native_fails < ES_NATIVE_TRIES) {
+			// the reopen below opens it again for this track, as native DSD
+			LOG_ERROR("Eversolo sink failed on native DSD: it opens again, native DSD");
+		} else {
+			// later tracks go as DoP (dsd.c reads output.dsdfmt at each track start), until the output has
+			// gone off and es_watch asks for native DSD again (_es_native_may_return)
+			LOG_ERROR("Eversolo sink failed on native DSD %u times running: later DSD tracks play as DoP until the output goes off",
+					  es_native_fails);
+			es_native_refused = true;
+			_es_dsd_format(false);
+		}
 	} else if (!ok && es) {
 		// as dsd_fall_back: later tracks decode to PCM (dsd.c reads output.dsdfmt at each track start)
 		if (!es_refused) {
@@ -1180,13 +1261,13 @@ static void *pcm_writer(void *arg) {
 		LOG_ERROR("PCM AudioTrack failed: PCM plays through OpenSL ES until the player restarts");
 		pcm_track_refused = true;
 	}
-	if ((reopen || !ok) && dsd_running) {
+	if ((reopen || !ok) && __atomic_load_n(&dsd_running, __ATOMIC_ACQUIRE)) {
 		// ended itself: hand the output back as portaudio does when its stream finishes
 		LOG_INFO("PCM output finished");
 		output.pa_reopen = true;
 		wake_controller();
 	}
-	dsd_running = false;
+	__atomic_store_n(&dsd_running, false, __ATOMIC_RELEASE);
 	UNLOCK;
 	return NULL;
 }
@@ -1200,7 +1281,7 @@ static void dsd_writer_start(bool hold) {
 	pa.dsd = true;
 	pcm_sas = pcm && (output.outfmt == DSD_U32_LE || pcm_sas_takes(pa.rate));
 	dsd_hold = hold;
-	dsd_running = true;
+	__atomic_store_n(&dsd_running, true, __ATOMIC_RELEASE);
 	if (hold) {
 		LOG_INFO("output hold at %u", pa.rate);
 	} else if (output.outfmt == DSD_U32_LE) {
@@ -1219,7 +1300,7 @@ static void dsd_writer_start(bool hold) {
 
 // called with the output lock held; the writer needs the lock to finish
 static void dsd_writer_stop(void) {
-	dsd_running = false;
+	__atomic_store_n(&dsd_running, false, __ATOMIC_RELEASE);
 	UNLOCK;
 	pthread_join(dsd_thread, NULL);
 	LOCK;
@@ -1264,6 +1345,8 @@ void output_init_pa(log_level level, const char *device, unsigned output_buf_siz
 	sas_dsd_refused = false;
 	es_refused = false;
 	es_native_refused = false;
+	es_native_fails = 0;
+	es_pa_closed = false;
 	if (es_on) {
 		LOG_INFO("DSD plays through Eversolo's sink");
 	}
@@ -1340,5 +1423,387 @@ void output_close_pa(void) {
 
 	output_close_common();
 }
+
+#if ANDROID_DSD
+/*
+ TEST BUILD (Eversolo glitch monitor, 2026-11-01): Simon hears an occasional short repeat in the A8's PCM output.
+ Three sensors place one, each logged with the time and the track position:
+ - the stream: es_mon_decoded looks for decoded frames that repeat frames up to MON_HISTORY_S earlier, so a repeat
+   already in what LMS sends (SqueezeDSP, LMS, the service) is named, with when it will be heard;
+ - our feed: es_mon_callback (pa_aaudio.c's data callback) counts AAudio's underruns on our stream and times the
+   gaps between callbacks;
+ - below us: es_mon_position (pa_aaudio.c, at each fresh timestamp) compares the frames the A8 reports played with
+   the time passed: a jump there is the A8 playing more, or less, than the time allows.
+ And two for gaps: es_mon_dry (output.c) counts the silence played while the output runs with its buffer empty,
+ and at each gapless track change es_mon_decoded says how far ahead of its play the next track's audio arrived.
+ es_mon_report (android.c's es_watch) logs them, and every minute while the output runs a summary: the sensors, the
+ lowest buffer levels, and the process's memory, threads and open files (a leak shows as growth). None of it
+ changes what is played. Eversolo only (es_on). Remove once the glitch is placed.
+ */
+#include <math.h>
+#include <time.h>
+#include <dirent.h>
+extern struct decodestate decode;
+extern struct streamstate stream;
+extern struct buffer *streambuf;
+
+#define MON_WIN 32             // frames a repeat is matched on, as a rolling hash
+#define MON_ANCHOR_MASK 63     // a window whose hash has these bits clear is looked up: about one frame in 64
+#define MON_TABLE_BITS 16      // anchors remembered, by hash
+#define MON_HISTORY_S 2        // a repeat is looked for this far back
+#define MON_MULT 0x9E3779B97F4A7C15ULL
+#define MON_REPORT_MS 250
+#define MON_SUMMARY_MS 60000
+#define MON_JUMP_MS 2.0        // a play position this far off the clock between two timestamps is logged
+#define MON_GAP_MS 100.0       // a gap between callbacks this long, and over 4 callback periods, is logged
+                               // (the A8's legacy AAudio callbacks are uneven: 40-70 ms gaps, no underrun)
+#define MON_TIGHT_S 1.0        // a next track arriving less than this ahead of its play is marked TIGHT
+
+// what two threads share goes through these: relaxed atomics, as only the values matter
+#define MON_GET(v)    __atomic_load_n(&(v), __ATOMIC_RELAXED)
+#define MON_SET(v, x) __atomic_store_n(&(v), (x), __ATOMIC_RELAXED)
+#define MON_ADD(v, x) __atomic_fetch_add(&(v), (x), __ATOMIC_RELAXED)
+#define MON_TAKE(v)   __atomic_exchange_n(&(v), 0, __ATOMIC_RELAXED)
+
+unsigned es_mon_summary_ms = MON_SUMMARY_MS; // the harness shortens it
+
+// the decoder thread's, and decode_flush's under the decode lock
+struct mon_anchor { u64_t hash, pos; };
+static struct mon_anchor mon_table[1 << MON_TABLE_BITS];
+static u64_t mon_keys[MON_WIN];
+static bool mon_same_at[MON_WIN];
+static u64_t mon_hash, mon_pow, mon_pos, mon_prev_key;
+static unsigned mon_filled, mon_same;
+static u64_t mon_run_first, mon_run_last, mon_run_offset;
+static unsigned mon_run_anchors;
+static u64_t mon_track_pos;      // mon_pos where the track being decoded starts
+static u8_t *mon_track_ptr;      // its output.track_start
+static unsigned mon_rate;        // its rate
+static u64_t mon_end_pos;        // mon_pos at the end of the frames being scanned
+static unsigned mon_end_buffered; // frames in the output buffer then
+static unsigned mon_out_rate;    // the rate playing then
+static u32_t mon_complete_ms;    // when the decoder last finished a stream
+static u32_t mon_repeats;        // atomic: es_mon_report reads it
+
+// the data callback's and output.c's (written), es_mon_report's (read and reset): atomic
+static s64_t mon_cb_last_ns, mon_cb_gap_max_ns;
+static u32_t mon_cb_count, mon_cb_frames;
+static s32_t mon_xruns = -1;
+static u32_t mon_pairs, mon_jumps, mon_pairs_skip;
+static s64_t mon_dev_max_us, mon_jump_last_us, mon_jump_depth_us; // play position off the clock, our queue
+static u64_t mon_dry_frames;
+
+static s64_t mon_now_ns(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (s64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static u64_t mon_key(s32_t l, s32_t r) {
+	u64_t x = ((u64_t)(u32_t)l << 32) | (u32_t)r;
+	x ^= x >> 33;
+	x *= 0xFF51AFD7ED558CCDULL;
+	x ^= x >> 33;
+	return x;
+}
+
+// called by decode_flush (a seek, a skip, a stop) under the decode lock: what came before is not compared with what follows
+void es_mon_reset(void) {
+	unsigned i;
+	memset(mon_table, 0, sizeof(mon_table));
+	mon_filled = mon_same = mon_run_anchors = 0;
+	mon_hash = mon_pos = 0;
+	mon_track_ptr = NULL;
+	mon_track_pos = 0;
+	for (mon_pow = 1, i = 1; i < MON_WIN; i++) mon_pow *= MON_MULT;
+}
+
+static void mon_run_close(void) {
+	unsigned rate = mon_rate ? mon_rate : 44100;
+	u64_t start = mon_run_first - MON_WIN; // the first frame of the first matching window
+	u64_t frames = mon_run_last - start;
+	u64_t at = start > mon_track_pos ? start - mon_track_pos : 0;
+	// the buffer ahead of it: this track's frames before it at the track's rate, the rest at the rate playing
+	u64_t ahead = mon_end_pos - start < mon_end_buffered ? mon_end_buffered - (mon_end_pos - start) : 0;
+	u64_t own = min(ahead, at);
+	double in_s = (double)own / rate + (double)(ahead - own) / (mon_out_rate ? mon_out_rate : rate);
+	if (!mon_run_anchors) return;
+	mon_run_anchors = 0;
+	MON_ADD(mon_repeats, 1);
+	LOG_INFO("Eversolo monitor: STREAM REPEAT: %.1f ms or more of the decoded audio repeats what came %.1f ms before it, "
+			 "at %u:%04.1f in the track being decoded; heard in about %.1f s",
+			 frames * 1000.0 / rate, mon_run_offset * 1000.0 / rate,
+			 (unsigned)(at / rate / 60), fmod((double)at / rate, 60.0), in_s);
+}
+
+static void mon_frame(s32_t l, s32_t r) {
+	u64_t key = mon_key(l, r), old = mon_keys[mon_pos % MON_WIN];
+	bool same = mon_filled && key == mon_prev_key;
+	mon_hash = (mon_filled >= MON_WIN ? mon_hash - old * mon_pow : mon_hash) * MON_MULT + key;
+	if (mon_filled >= MON_WIN && mon_same_at[mon_pos % MON_WIN]) mon_same--;
+	mon_keys[mon_pos % MON_WIN] = key;
+	mon_same_at[mon_pos % MON_WIN] = same;
+	if (same) mon_same++;
+	mon_prev_key = key;
+	mon_pos++;
+	if (mon_filled < MON_WIN) {
+		mon_filled++;
+		return;
+	}
+	// digital silence, and anything that holds still, matches itself wherever it comes back (a run of it only ever
+	// matches the frame before, under MON_WIN, so it is a stretch of it returning after music that needs this)
+	if (mon_same > MON_WIN / 4 || (mon_hash & MON_ANCHOR_MASK)) return;
+	{
+		unsigned rate = mon_rate ? mon_rate : 44100;
+		struct mon_anchor *e = &mon_table[mon_hash >> (64 - MON_TABLE_BITS)];
+		u64_t offset = e->pos ? mon_pos - e->pos : 0;
+		if (e->hash == mon_hash && e->pos && offset >= MON_WIN && offset <= (u64_t)rate * MON_HISTORY_S) {
+			if (mon_run_anchors && offset == mon_run_offset) {
+				mon_run_last = mon_pos;
+				mon_run_anchors++;
+			} else {
+				mon_run_close();
+				mon_run_first = mon_run_last = mon_pos;
+				mon_run_offset = offset;
+				mon_run_anchors = 1;
+			}
+		} else {
+			mon_run_close();
+		}
+		e->hash = mon_hash;
+		e->pos = mon_pos;
+	}
+}
+
+// called by decode.c's decode thread under the decode lock, after each decode call, with where the output buffer's
+// write pointer was before it: the frames in between are the ones just decoded
+void es_mon_decoded(u8_t *from) {
+	u8_t *to, *p;
+	size_t bytes, n;
+	bool pcm, next_track = false, running;
+	double ahead_s = 0;
+	if (!es_on) return;
+	if (!mon_pow) es_mon_reset();
+	if (decode.state == DECODE_COMPLETE) mon_complete_ms = gettime_ms(); // the decode thread's, under the decode lock
+	LOCK;
+	to = outputbuf->writep;
+	bytes = to >= from ? (size_t)(to - from) : (size_t)(to - outputbuf->buf) + (size_t)(outputbuf->wrap - from);
+	pcm = output.next_fmt == PCM;
+#if PROCESS
+	pcm = pcm && decode.direct;
+#endif
+	if (output.track_start && output.track_start != mon_track_ptr) {
+		size_t into = output.track_start >= from ? (size_t)(output.track_start - from) :
+					  (size_t)(output.track_start - outputbuf->buf) + (size_t)(outputbuf->wrap - from);
+		mon_track_ptr = output.track_start;
+		mon_track_pos = mon_pos + (into <= bytes ? into / BYTES_PER_FRAME : 0);
+		// a gapless change: the next track's first audio, with what is left of the last one ahead of it
+		running = output.state == OUTPUT_RUNNING;
+		if (running && output.current_sample_rate) {
+			size_t before = output.track_start >= outputbuf->readp ? (size_t)(output.track_start - outputbuf->readp) :
+							(size_t)(output.track_start - outputbuf->buf) + (size_t)(outputbuf->wrap - outputbuf->readp);
+			ahead_s = (double)(before / BYTES_PER_FRAME) / output.current_sample_rate;
+			next_track = true;
+		}
+	}
+	mon_rate = output.next_sample_rate;
+	mon_out_rate = output.current_sample_rate;
+	mon_end_buffered = _buf_used(outputbuf) / BYTES_PER_FRAME;
+	UNLOCK;
+	if (next_track) {
+		if (mon_complete_ms) {
+			LOG_INFO("Eversolo monitor: next track: its audio reached the buffer %.1f s before it plays, %.1f s after the "
+					 "last track's stream ended%s", ahead_s, (gettime_ms() - mon_complete_ms) / 1000.0,
+					 ahead_s < MON_TIGHT_S ? " (TIGHT)" : "");
+		} else {
+			LOG_INFO("Eversolo monitor: next track: its audio reached the buffer %.1f s before it plays%s", ahead_s,
+					 ahead_s < MON_TIGHT_S ? " (TIGHT)" : "");
+		}
+		mon_complete_ms = 0;
+	}
+	if (!pcm || bytes % BYTES_PER_FRAME || bytes > outputbuf->size / 2) {
+		// not PCM, or not frames this call wrote (a flush moved the pointer): start the window again
+		mon_run_close();
+		mon_filled = mon_same = 0;
+		mon_hash = 0;
+		return;
+	}
+	mon_end_pos = mon_pos + bytes / BYTES_PER_FRAME;
+	// the frames stay where they are: the output reads behind the write pointer, and only this thread writes
+	for (p = from; bytes; bytes -= n) {
+		s32_t *f;
+		if (p >= outputbuf->wrap) p = outputbuf->buf;
+		n = min(bytes, (size_t)(outputbuf->wrap - p));
+		for (f = (s32_t *)p; (u8_t *)f < p + n; f += 2) mon_frame(f[0], f[1]);
+		p += n;
+	}
+}
+
+// pa_aaudio.c: a data callback ran for frames; xruns is AAudio's underrun count for the stream (-1 unknown)
+void es_mon_callback(s32_t frames, s32_t xruns) {
+	s64_t now = mon_now_ns(), last = MON_GET(mon_cb_last_ns);
+	if (last && now - last > MON_GET(mon_cb_gap_max_ns)) MON_SET(mon_cb_gap_max_ns, now - last);
+	MON_SET(mon_cb_last_ns, now);
+	MON_ADD(mon_cb_count, 1);
+	MON_SET(mon_cb_frames, frames);
+	MON_SET(mon_xruns, xruns);
+}
+
+// pa_aaudio.c: the stream (re)starts, so the next callback's gap and the first timestamps mean nothing
+void es_mon_stream_start(void) {
+	MON_SET(mon_cb_last_ns, 0);
+	MON_SET(mon_pairs_skip, 3);
+}
+
+// pa_aaudio.c, at each fresh timestamp: played frames advanced by dpos while dns passed; depth = submitted - played
+void es_mon_position(s64_t dpos, s64_t dns, double rate, s64_t depth) {
+	s64_t dev_us = (s64_t)(((double)dpos - (double)dns * rate / 1e9) * 1e6 / rate);
+	if (MON_GET(mon_pairs_skip)) {
+		MON_ADD(mon_pairs_skip, -1);
+		return;
+	}
+	MON_ADD(mon_pairs, 1);
+	if (llabs(dev_us) > llabs(MON_GET(mon_dev_max_us))) MON_SET(mon_dev_max_us, dev_us);
+	if (llabs(dev_us) >= (s64_t)(MON_JUMP_MS * 1000)) {
+		MON_SET(mon_jump_last_us, dev_us);
+		MON_SET(mon_jump_depth_us, (s64_t)(depth * 1e6 / rate));
+		MON_ADD(mon_jumps, 1);
+	}
+}
+
+// output.c, under the output lock: silence is played while the output runs with its buffer empty
+void es_mon_dry(u32_t frames) {
+	if (es_on) MON_ADD(mon_dry_frames, frames);
+}
+
+// this process's memory (kB), threads and open files, from /proc; -1 where not readable
+static void mon_process(long *rss, long *peak, long *threads, long *files) {
+	char line[128];
+	FILE *f = fopen("/proc/self/status", "r");
+	DIR *d;
+	*rss = *peak = *threads = *files = -1;
+	if (f) {
+		while (fgets(line, sizeof(line), f)) {
+			sscanf(line, "VmRSS: %ld", rss);
+			sscanf(line, "VmHWM: %ld", peak);
+			sscanf(line, "Threads: %ld", threads);
+		}
+		fclose(f);
+	}
+	if ((d = opendir("/proc/self/fd"))) {
+		struct dirent *e;
+		*files = 0;
+		while ((e = readdir(d))) if (e->d_name[0] != '.') (*files)++;
+		closedir(d);
+		(*files)--; // the one opendir holds
+	}
+}
+
+// android.c's es_watch, every pass: logs what the callback sensors saw, at most every MON_REPORT_MS
+void es_mon_report(void) {
+	static u32_t last_report, last_summary;
+	static s32_t xruns_seen = 0, xruns_at_summary = 0;
+	static u32_t jumps_seen, jumps_at_summary, cb_at_summary, pairs_at_summary, repeats_at_summary;
+	static double gap_max_summary, dev_max_summary, dry_summary, out_min_s = -1;
+	static long stream_min = -1, rss_first = -1;
+	u32_t now = gettime_ms(), cb, frames_played;
+	s32_t xruns = MON_GET(mon_xruns);
+	u32_t jumps = MON_GET(mon_jumps);
+	u64_t dry;
+	double gap_ms, period_ms, track_s, out_s, dev_ms;
+	unsigned rate;
+	long stream_bytes;
+	bool running;
+	output_state ostate;
+	if (now - last_report < MON_REPORT_MS) return;
+	last_report = now;
+	if (!last_summary) last_summary = now;
+	LOCK;
+	frames_played = output.frames_played;
+	rate = output.current_sample_rate ? output.current_sample_rate : 44100;
+	ostate = output.state;
+	running = ostate == OUTPUT_RUNNING;
+	out_s = (double)(_buf_used(outputbuf) / BYTES_PER_FRAME) / rate;
+	UNLOCK;
+	mutex_lock(streambuf->mutex);
+	stream_bytes = (long)_buf_used(streambuf);
+	mutex_unlock(streambuf->mutex);
+	if (running) {
+		if (out_min_s < 0 || out_s < out_min_s) out_min_s = out_s;
+		if (stream_min < 0 || stream_bytes < stream_min) stream_min = stream_bytes;
+	}
+	track_s = (double)frames_played / rate;
+	cb = MON_GET(mon_cb_count);
+	gap_ms = MON_TAKE(mon_cb_gap_max_ns) / 1e6;
+	period_ms = MON_GET(mon_cb_frames) * 1000.0 / rate;
+	if (gap_ms > gap_max_summary) gap_max_summary = gap_ms;
+	dev_ms = MON_TAKE(mon_dev_max_us) / 1000.0;
+	if (fabs(dev_ms) > fabs(dev_max_summary)) dev_max_summary = dev_ms;
+	dry = MON_TAKE(mon_dry_frames);
+	if (dry) {
+		// silence with the output still running is a gap; the silence before a stop at the end of play is not
+		stream_state sstate;
+		decode_state dstate;
+		mutex_lock(streambuf->mutex);
+		sstate = stream.state;
+		mutex_unlock(streambuf->mutex);
+		mutex_lock(decode.mutex);
+		dstate = decode.state;
+		mutex_unlock(decode.mutex);
+		if (running) {
+			dry_summary += dry * 1000.0 / rate;
+			LOG_INFO("Eversolo monitor: OUTPUT RAN DRY: %.0f ms of silence played with the buffer empty, at %u:%04.1f "
+					 "in the track; stream %s, decoder %s, stream buffer %ld KB", dry * 1000.0 / rate,
+					 (unsigned)(track_s / 60), fmod(track_s, 60.0),
+					 sstate == STREAMING_HTTP ? "receiving" : sstate == STREAMING_WAIT || sstate == SEND_HEADERS ||
+					 sstate == RECV_HEADERS ? "connecting" : sstate == DISCONNECT ? "ended" : "stopped",
+					 dstate == DECODE_RUNNING ? "running" : dstate == DECODE_COMPLETE ? "finished" :
+					 dstate == DECODE_READY ? "ready" : "stopped", stream_bytes / 1024);
+		}
+	}
+	if (xruns >= 0 && xruns < xruns_seen) xruns_seen = xruns_at_summary = 0; // a new stream counts from 0
+	if (xruns > xruns_seen) {
+		LOG_INFO("Eversolo monitor: OUR STREAM UNDERRAN (AAudio underruns %d -> %d), longest callback gap %.1f ms, "
+				 "at %u:%04.1f in the track", xruns_seen, xruns, gap_ms, (unsigned)(track_s / 60), fmod(track_s, 60.0));
+		xruns_seen = xruns;
+	} else if (gap_ms >= MON_GAP_MS && gap_ms > 4 * period_ms) {
+		LOG_INFO("Eversolo monitor: LATE CALLBACK: %.1f ms between two (one is %.1f ms of audio), no underrun, "
+				 "at %u:%04.1f in the track", gap_ms, period_ms, (unsigned)(track_s / 60), fmod(track_s, 60.0));
+	}
+	if (jumps != jumps_seen) {
+		LOG_INFO("Eversolo monitor: POSITION JUMP: the A8 reports %+.1f ms played against the clock (%u such), "
+				 "our queue %.0f ms, at %u:%04.1f in the track", MON_GET(mon_jump_last_us) / 1000.0, jumps - jumps_seen,
+				 MON_GET(mon_jump_depth_us) / 1000.0, (unsigned)(track_s / 60), fmod(track_s, 60.0));
+		jumps_seen = jumps;
+	}
+	if (now - last_summary >= es_mon_summary_ms) {
+		u32_t pairs = MON_GET(mon_pairs), repeats = MON_GET(mon_repeats);
+		if (cb != cb_at_summary) {
+			long rss, peak, threads, files;
+			mon_process(&rss, &peak, &threads, &files);
+			if (rss_first < 0) rss_first = rss;
+			LOG_INFO("Eversolo monitor, last %u s: %u callbacks of %.1f ms, longest gap %.1f ms; underruns %d; "
+					 "%u timestamps, largest position step off the clock %+.2f ms, jumps %u; stream repeats %u; "
+					 "dry %.0f ms; lowest buffers: output %.1f s, stream %ld KB",
+					 (now - last_summary) / 1000, cb - cb_at_summary, period_ms, gap_max_summary,
+					 xruns >= 0 ? xruns - xruns_at_summary : -1, pairs - pairs_at_summary, dev_max_summary,
+					 jumps - jumps_at_summary, repeats - repeats_at_summary, dry_summary, out_min_s,
+					 stream_min >= 0 ? stream_min / 1024 : -1);
+			LOG_INFO("Eversolo monitor: memory %ld MB (peak %ld MB, %+ld MB since the first summary), threads %ld, "
+					 "open files %ld", rss >= 0 ? rss / 1024 : -1, peak >= 0 ? peak / 1024 : -1,
+					 rss >= 0 && rss_first >= 0 ? (rss - rss_first) / 1024 : 0, threads, files);
+		}
+		last_summary = now;
+		cb_at_summary = cb;
+		pairs_at_summary = pairs;
+		jumps_at_summary = jumps;
+		repeats_at_summary = repeats;
+		xruns_at_summary = xruns >= 0 ? xruns : 0;
+		gap_max_summary = dev_max_summary = dry_summary = 0;
+		out_min_s = -1;
+		stream_min = -1;
+	}
+}
+#endif
 
 #endif // PORTAUDIO

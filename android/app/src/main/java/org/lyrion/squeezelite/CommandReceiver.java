@@ -40,6 +40,9 @@ import java.util.Set;
 public class CommandReceiver extends BroadcastReceiver {
     private static final String START = "org.lyrion.squeezelite.START";
     private static final String STOP = "org.lyrion.squeezelite.STOP";
+    // The Eversolo helper's copy of BOOT_COMPLETED (its BootReceiver): the Eversolo force-stops this
+    // app at boot, and a force-stopped app gets no BOOT_COMPLETED of its own
+    private static final String BOOT = "org.lyrion.squeezelite.BOOT";
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -49,7 +52,7 @@ public class CommandReceiver extends BroadcastReceiver {
         }
         Utils.debug(act);
         if (act.equals(START) ||
-                (act.equals(Intent.ACTION_BOOT_COMPLETED) && Prefs.get(context).getBoolean(Prefs.START_ON_BOOT_KEY, Prefs.DEFAULT_START_ON_BOOT))) {
+                ((act.equals(Intent.ACTION_BOOT_COMPLETED) || act.equals(BOOT)) && Prefs.get(context).getBoolean(Prefs.START_ON_BOOT_KEY, Prefs.DEFAULT_START_ON_BOOT))) {
             startOnBoot(context);
         } else if (act.equals(STOP)) {
             PlayerService.stop(context);

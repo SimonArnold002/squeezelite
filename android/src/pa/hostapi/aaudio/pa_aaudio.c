@@ -52,6 +52,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <stdbool.h>
 #include "libaaudio.h"
 #include "pa_util.h"
 #include "pa_allocation.h"
@@ -62,6 +63,12 @@
 #include "pa_unix_util.h"
 
 int PaAAudio_ENABLED = 0;
+
+/* TEST BUILD (Eversolo glitch monitor): output_pa.c's sensors, fed from the data callback */
+extern bool es_on;
+extern void es_mon_callback(int32_t frames, int32_t xruns);
+extern void es_mon_stream_start(void);
+extern void es_mon_position(int64_t dpos, int64_t dns, double rate, int64_t depth);
 
 static unsigned long nativeBufferSize = 0;
 
@@ -308,6 +315,11 @@ static void FillTimeInfo(PaAAudioStream *aaudioStream, AAudioStream *stream,
             aaudioStream->output.halToOurNs = lagNs;
             aaudioStream->output.halToOurValid = 1;
         }
+        if (pairFresh && es_on && aaudioStream->output.prevPairValid) {
+            es_mon_position(framePosition - aaudioStream->output.prevPairPos,
+                            timeNanos - aaudioStream->output.prevPairNs, sampleRate,
+                            aaudioStream->output.framesSubmitted - framePosition);
+        }
         if (pairFresh) {
             /* Consumption rate since the previous fresh pair. Require the
              * position to advance so a time-only refresh cannot zero the
@@ -386,6 +398,9 @@ static aaudio_data_callback_result_t AaudioDataCallback(AAudioStream *stream, vo
 
     if (aaudioStream->output.use) {
         FillTimeInfo(aaudioStream, stream, numFrames, &timeInfo);
+        if (es_on) {
+            es_mon_callback(numFrames, LibAAudioStream_getXRunCount(stream));
+        }
     }
 
     PaUtil_BeginBufferProcessing(&aaudioStream->bufferProcessor, &timeInfo, aaudioStream->cbFlags);
@@ -455,6 +470,9 @@ static PaError StartStream(PaStream *s) {
     aaudioStream->output.prevPairValid = 0;
     aaudioStream->output.halToOurValid = 0;
     aaudioStream->output.slopeHz = 0;
+    if (es_on) {
+        es_mon_stream_start();
+    }
     if (aaudioStream->output.use && aaudioStream->output.stream && LibAAudioStream_requestStart(aaudioStream->output.stream) != AAUDIO_OK) {
         return paUnanticipatedHostError;
     }

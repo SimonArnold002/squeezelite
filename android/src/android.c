@@ -39,8 +39,11 @@ extern bool user_rates;
 extern bool pcm_track_on;
 extern bool sas_on;
 extern bool es_on;
+extern bool pcm_check_header;
+extern void es_mon_report(void); // TEST BUILD (Eversolo glitch monitor), output_pa.c
 #if DSD
 extern dsd_format _es_dsd_format(bool native);
+extern bool _es_native_may_return(void);
 #endif
 
 static JavaVM *jvm = NULL;
@@ -872,6 +875,26 @@ static void es_follow_dsd_mode(int was, int mode) {
 	}
 }
 
+// The A8 is set to Native and later DSD tracks go as DoP: its output did not take native DSD when last
+// asked (at the player's start, as early in a boot, or at a change of the setting), or the sink failed on
+// it twice running (output_pa.c). Asked again at each ES_MODE_MS pass, so native DSD comes back from the
+// next DSD track once the output takes it, and after a failure once the output has gone off. Asked once,
+// a no at the start held every DSD track on DoP until the player restarted
+static void es_native_return(void) {
+	bool may;
+	dsd_format fmt = DOP;
+	mutex_lock(outputbuf->mutex);
+	may = _es_native_may_return();
+	mutex_unlock(outputbuf->mutex);
+	if (!may || !es_native_ok()) return;
+	mutex_lock(outputbuf->mutex);
+	fmt = _es_dsd_format(true);
+	mutex_unlock(outputbuf->mutex);
+	if (fmt == DSD_U32_BE) {
+		LOG_INFO("Eversolo: native DSD again from the next DSD track");
+	}
+}
+
 static void *es_watch(void *arg) {
 	char now[PROP_VALUE_MAX];
 	u32_t active_since = 0, type_read_at = 0, mode_read_at = gettime_ms();
@@ -889,6 +912,8 @@ static void *es_watch(void *arg) {
 			if (m != mode) {
 				es_follow_dsd_mode(mode, m);
 				mode = m;
+			} else if (mode == ES_DSD_NATIVE && es_dsd_mode_at_start != ES_DSD_PCM) {
+				es_native_return(); // not when LMS was told no DSD at the start (PCM)
 			}
 		}
 		mutex_lock(outputbuf->mutex);
@@ -953,6 +978,7 @@ static void *es_watch(void *arg) {
 			wake_controller();
 			if (was_playing) es_pause_lms();
 		}
+		es_mon_report(); // TEST BUILD (Eversolo glitch monitor), output_pa.c
 		usleep(ES_WATCH_MS * 1000);
 	}
 	return NULL;
@@ -1225,15 +1251,27 @@ JNIEXPORT void JNICALL Java_org_lyrion_squeezelite_Library_start(JNIEnv *env, jo
 		max_rate = hiby_rates[0];
 		LOG_INFO("HiBy audio service: PCM up to %u and native DSD through it", hiby_rates[0]);
 	} else if (es_on) {
+		// the A8's rates before the output buffer is sized (below), so it is scaled as above 192k: 28 MB,
+		// 9.2 s at 384k, 4.6 s at 768k. Unscaled (3.5 MB: 1.15 s at 384k, 0.57 s at 768k) a gapless change
+		// at 384k had 0.3 s to spare: the player asks LMS for the next track only once its stream buffer
+		// is empty, and LMS took 0.7 s to start the next SqueezeDSP chain (ledger EVERSOLO REPEATED FRAMES)
+		memcpy(rates, es_rates, sizeof(es_rates));
+		user_rates = true;
 		// DSD as the A8's DSD output setting says, as Eversolo's squeezelite follows it. Native DSD
 		// frames run at the DSD rate / 32: up to DSD512 (705.6k, the top of the DAC's AUDIO_FORMAT_DSD
 		// rates); DoP frames at the DSD rate / 16: up to DSD256 (705.6k, under the DAC's 768k). Higher
 		// DSD is converted here to PCM (output.dsd_max_rate, below). On PCM the player does not offer
-		// DSD, so LMS converts it. es_watch follows a later change of the setting
+		// DSD, so LMS converts it. es_watch follows a later change of the setting, and on Native asks again
+		// each second while DSD goes as DoP (es_native_return)
 		int mode = es_dsd_mode();
 		bool native = mode == ES_DSD_NATIVE && es_native_ok();
 		es_dsd_mode_at_start = mode;
 		dsd_outfmt = native ? DSD_U32_BE : DOP;
+		// a WAV or AIFF header at a stream's start is read, as squeezelite's -W does: the player lists wav to LMS,
+		// and the header's depth, rate and channels override the strm announce (the source track's format).
+		// SqueezeDSP offers its PCM output (24-bit WAV) only to a player that lists wav. A stream with no header
+		// plays as announced, as before
+		pcm_check_header = true;
 		es_log_start();
 		if (eversolo_name && eversolo_name[0]) {
 			// the user's choice (app setting): the Eversolo's own now playing screen
@@ -1246,7 +1284,7 @@ JNIEXPORT void JNICALL Java_org_lyrion_squeezelite_Library_start(JNIEnv *env, jo
 			LOG_INFO("Eversolo audio sink: native DSD through it, up to DSD512 (the A8's DSD output is set to Native)");
 		} else {
 			LOG_INFO("Eversolo audio sink: DSD as DoP through it, up to DSD256 (the A8's DSD output is set to %s%s)",
-					 es_dsd_mode_name(mode), mode == ES_DSD_NATIVE ? ", but its output does not take native DSD" : "");
+					 es_dsd_mode_name(mode), mode == ES_DSD_NATIVE ? ", but its output does not take native DSD now: asked again each second" : "");
 		}
 	} else {
 		exclude_codecs = "dsd";
@@ -1293,10 +1331,9 @@ JNIEXPORT void JNICALL Java_org_lyrion_squeezelite_Library_start(JNIEnv *env, jo
 
 #if DSD
 	if (es_on) {
-		// after the buffer size, which stays as it was when the probe gave these rates
-		memcpy(rates, es_rates, sizeof(es_rates));
-		user_rates = true;
 		idle = ES_IDLE_MS;
+		LOG_INFO("Eversolo: output buffer %u KB: %.1f s at 384k, %.1f s at 768k", output_buf_size / 1024,
+				 output_buf_size / (384000.0 * BYTES_PER_FRAME), output_buf_size / (768000.0 * BYTES_PER_FRAME));
 	}
 #endif
 	output_init_pa(log_output, output_device, output_buf_size, output_params, rates, rate_delay, (unsigned int)idle, 0!=fixed_vol);

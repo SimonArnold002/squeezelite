@@ -30,6 +30,10 @@ extern struct buffer *outputbuf;
 extern struct streamstate stream;
 extern struct outputstate output;
 extern struct processstate process;
+#if ANDROID && DSD
+extern void es_mon_decoded(u8_t *from); // TEST BUILD (Eversolo glitch monitor), output_pa.c
+extern void es_mon_reset(void);
+#endif
 
 struct decodestate decode;
 struct codec *codecs[MAX_CODECS];
@@ -82,8 +86,14 @@ static void *decode_thread(void *vargp) {
 			);
 			
 			if (space > min_space && (bytes > codec->min_read_bytes || toend)) {
+#if ANDROID && DSD
+				u8_t *mon_from = outputbuf->writep; // TEST BUILD (Eversolo glitch monitor), output_pa.c
+#endif
 				
 				decode.state = codec->decode();
+#if ANDROID && DSD
+				es_mon_decoded(mon_from);
+#endif
 
 				IF_PROCESS(
 					if (process.in_frames) {
@@ -244,6 +254,9 @@ void decode_flush(void) {
 	LOG_INFO("decode flush");
 	LOCK_D;
 	decode.state = DECODE_STOPPED;
+#if ANDROID && DSD
+	es_mon_reset(); // TEST BUILD (Eversolo glitch monitor), output_pa.c
+#endif
 	IF_PROCESS(
 		process_flush();
 	);

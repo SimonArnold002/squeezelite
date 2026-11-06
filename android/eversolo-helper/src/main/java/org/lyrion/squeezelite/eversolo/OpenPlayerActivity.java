@@ -28,7 +28,7 @@ import android.os.Bundle;
  */
 public class OpenPlayerActivity extends Activity {
     // Should no player have bound yet: the test build first, then the released app
-    private static final String[] PLAYERS = {"org.lyrion.squeezelite.dsdtest", "org.lyrion.squeezelite"};
+    static final String[] PLAYERS = {"org.lyrion.squeezelite.dsdtest", "org.lyrion.squeezelite"};
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {

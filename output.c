@@ -24,6 +24,9 @@
 #include "squeezelite.h"
 
 static log_level loglevel;
+#if ANDROID && DSD
+extern void es_mon_dry(u32_t frames); // TEST BUILD (Eversolo glitch monitor), output_pa.c
+#endif
 
 struct outputstate output;
 
@@ -110,6 +113,9 @@ frames_t _output_frames(frames_t avail) {
 	
 	// play silence if buffering or no frames
 	if (output.state <= OUTPUT_BUFFER || frames == 0) {
+#if ANDROID && DSD
+		if (output.state == OUTPUT_RUNNING) es_mon_dry(min(avail, MAX_SILENCE_FRAMES)); // TEST BUILD (Eversolo), output_pa.c
+#endif
 		silence = true;
 		frames = min(avail, MAX_SILENCE_FRAMES);
 	}
