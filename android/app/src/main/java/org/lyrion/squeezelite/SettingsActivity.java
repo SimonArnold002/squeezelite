@@ -23,12 +23,19 @@ package org.lyrion.squeezelite;
 import android.Manifest;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.graphics.drawable.ColorDrawable;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.InputType;
 import android.view.MenuItem;
 import android.widget.EditText;
@@ -49,6 +56,8 @@ import androidx.preference.PreferenceFragmentCompat;
 import androidx.preference.PreferenceManager;
 import androidx.preference.SwitchPreferenceCompat;
 
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedList;
@@ -147,6 +156,11 @@ public class SettingsActivity extends AppCompatActivity {
         private SettingsActivity activity = null;
         private Discovery discovery = null;
 
+        private static final String EVERSOLO_UNINSTALL_KEY = "eversolo_uninstall";
+        private static final String UNINSTALL_RESULT = "org.lyrion.squeezelite.UNINSTALL_RESULT";
+        private BroadcastReceiver uninstallResult = null;
+        private String uninstalling = null; // the package Android was last asked to remove
+
         public void setActivity(SettingsActivity activity) {
             this.activity = activity;
         }
@@ -173,6 +187,26 @@ public class SettingsActivity extends AppCompatActivity {
                 if (Utils.isEversolo() && getContext() != null && Utils.isEversoloHelperInstalled(getContext())) {
                     eversoloNowPlaying.setSummary(R.string.eversolo_now_playing_summary_helper);
                 }
+            }
+
+            // Eversolo: the helper app has no entry in the app list, so the two are removed from here,
+            // the helper first
+            final Preference eversoloUninstall = getPreferenceManager().findPreference(EVERSOLO_UNINSTALL_KEY);
+            if (eversoloUninstall != null) {
+                eversoloUninstall.setVisible(Utils.isEversolo());
+                eversoloUninstall.setOnPreferenceClickListener(arg0 -> {
+                    final Context context = getContext();
+                    if (context == null) {
+                        return true;
+                    }
+                    new AlertDialog.Builder(context)
+                            .setTitle(R.string.eversolo_uninstall)
+                            .setMessage(R.string.eversolo_uninstall_confirm)
+                            .setPositiveButton(android.R.string.ok, (dialog, which) -> eversoloUninstall(context.getApplicationContext()))
+                            .setNegativeButton(android.R.string.cancel, (dialog, which) -> dialog.cancel())
+                            .show();
+                    return true;
+                });
             }
 
             final Preference addressButton = getPreferenceManager().findPreference(Prefs.SERVER_KEY);
@@ -250,11 +284,97 @@ public class SettingsActivity extends AppCompatActivity {
             PreferenceManager.getDefaultSharedPreferences(getContext()).registerOnSharedPreferenceChangeListener(this);
         }
 
+        // The Eversolo's own API (its remote app's): removes an installed app with no prompt
+        // (zidoo_control AppControlService; run on the A8 2026-11-13: gone in 2 s, nothing on screen)
+        private static final String EVERSOLO_UNINSTALL = "http://127.0.0.1:9529/ZidooControlCenter/Apps/uninstallApp?packageName=";
+
+        private static void eversoloRemove(String pkg) {
+            HttpURLConnection conn = null;
+            try {
+                Utils.info("Uninstall of " + pkg + " asked of the Eversolo");
+                conn = (HttpURLConnection) new URL(EVERSOLO_UNINSTALL + pkg).openConnection();
+                conn.setConnectTimeout(2000);
+                conn.setReadTimeout(15000);
+                Utils.info("Uninstall of " + pkg + ": the Eversolo answered " + conn.getResponseCode());
+            } catch (Exception e) {
+                Utils.warn("Uninstall of " + pkg + " by the Eversolo failed - " + e);
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        }
+
+        // The helper app first, then this app, both by the Eversolo. Whichever it leaves goes to
+        // Android's own uninstall, with its prompt (uninstall(), which keeps the same order)
+        private void eversoloUninstall(final Context app) {
+            new Thread(() -> {
+                if (Utils.isEversoloHelperInstalled(app)) {
+                    eversoloRemove(Utils.EVERSOLO_HELPER_PACKAGE);
+                }
+                final boolean helperLeft = Utils.isEversoloHelperInstalled(app);
+                if (!helperLeft) {
+                    // Not returned from when it works: the removal ends this process
+                    eversoloRemove(app.getPackageName());
+                }
+                new Handler(Looper.getMainLooper()).post(() ->
+                        uninstall(helperLeft ? Utils.EVERSOLO_HELPER_PACKAGE : app.getPackageName()));
+            }).start();
+        }
+
+        // Asks Android to remove a package; Android shows its own prompt. The helper's removal, once
+        // done, is followed by this app's. A refusal or a failure ends it there: this app stays.
+        private void uninstall(String pkg) {
+            final Context context = getContext();
+            if (context == null) {
+                return;
+            }
+            final Context app = context.getApplicationContext();
+            if (uninstallResult == null) {
+                uninstallResult = new BroadcastReceiver() {
+                    @Override
+                    public void onReceive(Context c, Intent intent) {
+                        int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+                        if (PackageInstaller.STATUS_PENDING_USER_ACTION == status) {
+                            Intent prompt = intent.getParcelableExtra(Intent.EXTRA_INTENT);
+                            if (prompt != null && getActivity() != null) {
+                                getActivity().startActivity(prompt);
+                            }
+                            return;
+                        }
+                        String done = uninstalling;
+                        uninstalling = null;
+                        Utils.info("Uninstall of " + done + ": status " + status + " "
+                                   + intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
+                        if (PackageInstaller.STATUS_SUCCESS == status && Utils.EVERSOLO_HELPER_PACKAGE.equals(done)) {
+                            uninstall(c.getPackageName());
+                        }
+                    }
+                };
+                ContextCompat.registerReceiver(app, uninstallResult, new IntentFilter(UNINSTALL_RESULT), ContextCompat.RECEIVER_NOT_EXPORTED);
+            }
+            uninstalling = pkg;
+            // Mutable: Android adds the status to it
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? PendingIntent.FLAG_MUTABLE : 0);
+            PendingIntent result = PendingIntent.getBroadcast(app, 0, new Intent(UNINSTALL_RESULT).setPackage(app.getPackageName()), flags);
+            try {
+                Utils.info("Uninstall of " + pkg + " asked");
+                app.getPackageManager().getPackageInstaller().uninstall(pkg, result.getIntentSender());
+            } catch (RuntimeException e) {
+                uninstalling = null;
+                Utils.error("Uninstall of " + pkg + " refused", e);
+            }
+        }
+
         @Override
         public void onDestroy() {
             super.onDestroy();
             if (getContext()!=null) {
                 PreferenceManager.getDefaultSharedPreferences(getContext()).unregisterOnSharedPreferenceChangeListener(this);
+                if (uninstallResult != null) {
+                    getContext().getApplicationContext().unregisterReceiver(uninstallResult);
+                    uninstallResult = null;
+                }
             }
         }
 

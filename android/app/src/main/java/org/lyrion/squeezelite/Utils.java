@@ -93,6 +93,35 @@ public class Utils {
         }
     }
 
+    // Starts the helper for a moment (MainActivity, each time the app is opened), whatever the now
+    // playing setting. Android sends nothing to an app that has not run since it was installed or was
+    // force-stopped, and the helper removes itself on a signal: the player's removal, or a boot with no
+    // player (its BootReceiver; left behind on the A8 2026-11-13 when it had never been started)
+    public static void wakeEversoloHelper(Context context) {
+        if (!isEversolo() || !isEversoloHelperInstalled(context)) {
+            return;
+        }
+        final Context app = context.getApplicationContext();
+        final android.content.ServiceConnection connection = new android.content.ServiceConnection() {
+            @Override public void onServiceConnected(android.content.ComponentName name, android.os.IBinder service) { }
+            @Override public void onServiceDisconnected(android.content.ComponentName name) { }
+        };
+        try {
+            app.bindService(new android.content.Intent().setComponent(new android.content.ComponentName(
+                                EVERSOLO_HELPER_PACKAGE, EVERSOLO_HELPER_PACKAGE + ".NowPlayingService")),
+                            connection, Context.BIND_AUTO_CREATE);
+        } catch (SecurityException e) {
+            warn("Eversolo helper: start refused - " + e);
+        }
+        // Unbound whatever bindService returned, as Android asks
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+            try {
+                app.unbindService(connection);
+            } catch (IllegalArgumentException ignored) {
+            }
+        }, 3000);
+    }
+
     // The Eversolo's own now playing screen chosen, with the helper there to show it
     public static boolean useEversoloHelper(Context context) {
         return useEversoloNowPlaying(context) && isEversoloHelperInstalled(context);

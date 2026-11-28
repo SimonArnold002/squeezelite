@@ -69,7 +69,8 @@ public class Prefs {
     public static final String DEFAULT_PLAYER_MAC = "01:02:03:04:05:06";
     public static final String DEFAULT_CONNECTION_LOST_TIMEOUT = "60";
     public static final String DEFAULT_INITIAL_CONNECTION_TIMEOUT = "0";
-    public static boolean DEFAULT_START_SERVICE = false;
+    // On an Eversolo the player starts when the app is opened (Simon 2026-11-13); elsewhere off, as before
+    public static boolean DEFAULT_START_SERVICE = Utils.isEversolo();
     public static boolean DEFAULT_USE_WAKE_LOCK = false;
     public static String DEFAULT_VOLUME_CONTROL = VOLUME_CONTROL_SYNCHRONIZED;
     public static boolean DEFAULT_RESTORE_VOLUME = true;
@@ -77,8 +78,9 @@ public class Prefs {
     public static String DEFAULT_MAX_BITRATE_WHEN = String.valueOf(MAX_BITRATE_WHEN_EITHER);
     public static String DEFAULT_STREAM_BUFFER = "0";
     public static boolean DEFAULT_USE_OPENSLES = false;
-    public static boolean DEFAULT_EVERSOLO_NOW_PLAYING = false;
-    public static boolean DEFAULT_START_ON_BOOT = false;
+    // On an Eversolo both start switched on (Simon 2026-11-13); elsewhere off, as before
+    public static boolean DEFAULT_EVERSOLO_NOW_PLAYING = Utils.isEversolo();
+    public static boolean DEFAULT_START_ON_BOOT = Utils.isEversolo();
     public static String DEFAULT_START_ON_BOOT_DELAY = "0";
     public static boolean DEFAULT_STOP_ON_POWER_OFF = true;
     public static boolean DEFAULT_SEND_TRACK_DETAILS = true;
@@ -226,7 +228,9 @@ public class Prefs {
         return sharedPreferences;
     }
 
+    // An Eversolo needs no first visit to Settings: with no server set the player finds one itself
+    // when it starts, and the defaults above are the Eversolo's (Simon 2026-11-13)
     public static boolean hasBeenConfigured(SharedPreferences prefs) {
-        return prefs.contains(Prefs.SERVER_KEY) || !prefs.getBoolean(Prefs.INITIAL_KEY, true);
+        return prefs.contains(Prefs.SERVER_KEY) || !prefs.getBoolean(Prefs.INITIAL_KEY, true) || Utils.isEversolo();
     }
 }

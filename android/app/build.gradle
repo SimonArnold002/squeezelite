@@ -33,9 +33,10 @@ android {
     }
     buildTypes {
         debug {
-            // DSD test build: installs beside the released app instead of over it
-            applicationIdSuffix ".dsdtest"
-            versionNameSuffix "-dsdtest-eversolo-25"
+            // The Eversolo build: installs beside the released app instead of over it. Not ".eversolo":
+            // that is the helper app's package (eversolo-helper)
+            applicationIdSuffix ".eversoloplayer"
+            versionNameSuffix "-eversolo-33"
         }
         release {
             minifyEnabled true
@@ -50,9 +51,34 @@ android {
             }
         }
     }
+    // The Eversolo helper app travels inside this APK (assets/eversolo-helper.apk) and is installed from
+    // it on an Eversolo (EversoloHelperInstall): one download. It stays its own package, as the Eversolo
+    // force-stops the playing app by package name
+    sourceSets {
+        debug.assets.srcDirs += layout.buildDirectory.dir("generated/eversoloHelper/debug").get().asFile
+        release.assets.srcDirs += layout.buildDirectory.dir("generated/eversoloHelper/release").get().asFile
+    }
     namespace 'org.lyrion.squeezelite'
     lint {
         checkReleaseBuilds false
+    }
+}
+
+// Builds the helper for the same build type and copies its APK into this app's assets
+['debug', 'release'].each { type ->
+    def cap = type.capitalize()
+    def copy = tasks.register("bundleEversoloHelper${cap}", Copy) {
+        dependsOn ":eversolo-helper:assemble${cap}"
+        from(project(':eversolo-helper').layout.buildDirectory.dir("outputs/apk/${type}")) {
+            include '*.apk'
+            rename { 'eversolo-helper.apk' }
+        }
+        into layout.buildDirectory.dir("generated/eversoloHelper/${type}")
+    }
+    tasks.configureEach { task ->
+        if (task.name in ["merge${cap}Assets".toString(), "generate${cap}LintReportModel".toString(), "lintAnalyze${cap}".toString()]) {
+            task.dependsOn copy
+        }
     }
 }
 

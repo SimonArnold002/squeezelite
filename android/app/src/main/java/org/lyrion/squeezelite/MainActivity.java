@@ -61,9 +61,24 @@ public class MainActivity extends AppCompatActivity {
     protected void onCreate(Bundle savedInstanceState) {
         Utils.info("");
         super.onCreate(savedInstanceState);
+        Utils.wakeEversoloHelper(this);
+
+        // Eversolo: the helper app carried in this APK goes on first (Android asks), before the player
+        // starts, as the player takes the helper's name when it starts (Library). This screen shows
+        // meanwhile and is opened afresh when Android reports the outcome, whatever it is
+        final boolean installingHelper = !Utils.isPlayerRunning(this) && EversoloHelperInstall.needed(this);
+        if (installingHelper) {
+            EversoloHelperInstall.install(this, () -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    Intent again = getIntent();
+                    finish();
+                    startActivity(again);
+                }
+            });
+        }
 
         SharedPreferences prefs = Prefs.get(this);
-        if (prefs.getBoolean(Prefs.START_SERVICE_KEY, Prefs.DEFAULT_START_SERVICE) && canStartPlayer()) {
+        if (!installingHelper && prefs.getBoolean(Prefs.START_SERVICE_KEY, Prefs.DEFAULT_START_SERVICE) && canStartPlayer()) {
             Intent intent = getIntent();
             boolean askedToStartPlayer = null!=intent && intent.getBooleanExtra(START_PLAYER_EXTRA, false);
             boolean alreadyRunning = Utils.isPlayerRunning(this);

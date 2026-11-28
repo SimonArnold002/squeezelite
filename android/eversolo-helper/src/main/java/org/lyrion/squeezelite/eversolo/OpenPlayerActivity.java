@@ -27,8 +27,8 @@ import android.os.Bundle;
  * activity when its source icon is tapped, and that package is this helper's.
  */
 public class OpenPlayerActivity extends Activity {
-    // Should no player have bound yet: the test build first, then the released app
-    static final String[] PLAYERS = {"org.lyrion.squeezelite.dsdtest", "org.lyrion.squeezelite"};
+    // Should no player have bound yet: the Eversolo build first, then the released app
+    static final String[] PLAYERS = {"org.lyrion.squeezelite.eversoloplayer", "org.lyrion.squeezelite"};
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -40,6 +40,11 @@ public class OpenPlayerActivity extends Activity {
         }
         if (null != intent) {
             startActivity(intent);
+        } else {
+            // No player left to open (it was removed while this app was force-stopped, so Android told
+            // it nothing): this app goes too
+            HelperLog.open(this);
+            BootReceiver.removeSelf(getPackageName(), null);
         }
         finish();
     }

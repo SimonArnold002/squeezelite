@@ -18,6 +18,24 @@ Features:
     height="80">](https://f-droid.org/packages/org.lyrion.squeezelite)
 [<img src="https://gitlab.com/IzzyOnDroid/repo/-/raw/master/assets/IzzyOnDroid.png" height="80" alt="Get it at IzzyOnDroid">](https://apt.izzysoft.de/packages/org.lyrion.squeezelite)
 
+<h2>Eversolo DMP-A8</h2>
+
+Install the one APK and open Squeezelite Eversolo. Android asks once more, to install the Squeezelite helper app that comes inside it. The player then starts, finds your Lyrion server and shows on the Eversolo's own now playing screen. It starts again by itself after a reboot.
+
+To uninstall, use either:
+- the app's Settings → **Uninstall Squeezelite**
+- the Eversolo's own Uninstall (hold on Squeezelite Eversolo in the app list)
+
+Both remove the player and its helper.
+
+**Known issue.** The helper can be left behind when the Eversolo's own Uninstall is used after the player was stopped and another source has played. It has no entry in the app list. To remove it, open this address in a browser on any device on the same network, with your Eversolo's IP address in place of `EVERSOLO-IP`:
+
+```
+http://EVERSOLO-IP:9529/ZidooControlCenter/Apps/uninstallApp?packageName=org.lyrion.squeezelite.eversolo
+```
+
+A reply of `{"status":200}` means it has been removed.
+
 <br>
 Original README of Squeezelite:
 <br>

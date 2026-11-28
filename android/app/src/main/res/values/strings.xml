@@ -57,6 +57,8 @@
     <string name="eversolo_now_playing">Use Eversolo\'s now playing screen</string>
     <string name="eversolo_now_playing_summary">Shows the track on the Eversolo\'s own screen, with its VU meters and spectrum, and switches to it when playback starts. Without the Squeezelite Eversolo helper app, the Eversolo closes this player whenever another source plays, and it has to be started again. Applies the next time the player starts.</string>
     <string name="eversolo_now_playing_summary_helper">Shows the track on the Eversolo\'s own screen, with its VU meters and spectrum, and switches to it when playback starts. The Squeezelite Eversolo helper app is installed, so the player keeps running when another source plays. Applies the next time the player starts.</string>
+    <string name="eversolo_uninstall">Uninstall Squeezelite</string>
+    <string name="eversolo_uninstall_confirm">Removes the player and its helper app.</string>
     <string name="audio_focus">Use audio focus</string>
     <string name="audio_focus_summary">Take Android audio focus whilst playing, and pause when another app (e.g. a phone call) takes it. Required for sound to be sent to Android Auto</string>
     <string name="now_playing">Now playing</string>

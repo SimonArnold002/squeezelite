@@ -91,6 +91,13 @@
             app:summary="@string/eversolo_now_playing_summary"
             app:title="@string/eversolo_now_playing"
             app:singleLineTitle="false"/>
+
+        <!-- Eversolo players only: removes the helper app, then this app (SettingsActivity) -->
+        <Preference
+            app:iconSpaceReserved="false"
+            app:key="eversolo_uninstall"
+            app:title="@string/eversolo_uninstall"
+            app:singleLineTitle="false"/>
     </PreferenceCategory>
 
     <PreferenceCategory
