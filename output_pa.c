@@ -693,6 +693,16 @@ static int pa_callback(void *pa_input, void *pa_output, unsigned long pa_frames_
 
 	LOCK;
 
+#if ANDROID_DSD
+	if (pa.fmt != output.outfmt) {
+		// this output has finished, but AAudio keeps calling until it closes: play silence, as the
+		// buffer now holds the next track in another format (DSD played as PCM is loud static)
+		memset(optr, 0, pa_frames_wanted * BYTES_PER_FRAME);
+		UNLOCK;
+		return paComplete;
+	}
+#endif
+
 #ifndef PA18API
 	if (time_info->outputBufferDacTime > time_info->currentTime) {
 		// workaround for wdm-ks which can return outputBufferDacTime with a different epoch

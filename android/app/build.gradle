@@ -36,7 +36,7 @@ android {
             // The Eversolo build: installs beside the released app instead of over it. Not ".eversolo":
             // that is the helper app's package (eversolo-helper)
             applicationIdSuffix ".eversoloplayer"
-            versionNameSuffix "-eversolo-33"
+            versionNameSuffix "-eversolo-36"
         }
         release {
             minifyEnabled true
